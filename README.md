@@ -169,6 +169,27 @@ Clients then call `<litellm>/typesafe/v1/systemone` with a LiteLLM key (TypeSafe
 `TYPESAFE_BASE_URL=<litellm>/typesafe`). The LiteLLM page checks the setup and warns when LiteLLM
 can reach Ollaya's management API.
 
+### LiteLLM model sync
+
+With `LITELLM_URL` and `LITELLM_KEY` set, the manager periodically registers the installed Ollama
+models as `ollama/<name>` in LiteLLM and removes entries it created itself:
+
+- A model is registered only if no LiteLLM entry of any origin already has the name
+  `ollama/<name>`. Entries created by the sync carry `model_info.managed_by = "ollama-manager"`.
+- An entry is removed only if all of these hold: its name starts with `ollama/`, it carries
+  `model_info.managed_by = "ollama-manager"`, its `litellm_params.api_base` equals `OLLAMA_HOST`
+  (a trailing slash is ignored), the Ollama model list loaded and is not empty, and the model is
+  no longer in Ollama.
+- Everything else is left alone. Hand-added entries and entries from older versions without the
+  marker are never removed or marked. Unmarked older `ollama/<name>` entries for deleted models
+  are only reported as kept, so you can delete them in LiteLLM if they are stale.
+- If LiteLLM's model list cannot be read (or Ollama's answer is invalid), the run fails without
+  registering or removing anything. Every request has a 30 s timeout.
+
+Entries left after you change `OLLAMA_HOST` or remove the last Ollama model are not cleaned up
+automatically and must be deleted by hand in LiteLLM. Entries created by older versions without
+the marker must also be deleted by hand in LiteLLM.
+
 ### Environment variables
 
 | Variable | Required | Description |
