@@ -36,12 +36,12 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/ollaya-models
-          key: ollaya-models-${{ env.MODEL }}
+          key: ollaya-models-v2-${{ env.MODEL }}
 
       - name: Start Ollaya
         run: |
           mkdir -p "$RUNNER_TEMP/ollaya-models"
-          chmod 777 "$RUNNER_TEMP/ollaya-models"
+          chmod -R 777 "$RUNNER_TEMP/ollaya-models"
           docker run -d --name ollaya -p 11435:11435 \
             -e OLLAYA_HOST=0.0.0.0 -e OLLAYA_API_KEY \
             -v "$RUNNER_TEMP/ollaya-models:/home/ollaya/.ollaya/models" \
