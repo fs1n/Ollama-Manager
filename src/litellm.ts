@@ -17,11 +17,30 @@ export interface SyncResult {
   details: SyncDetail[];
 }
 
-// The "ollama/" prefix marks entries this tool created — nothing else in
-// LiteLLM is ever touched.
+// Entries this tool creates carry the "ollama/" name prefix and the
+// model_info.managed_by marker — nothing else in LiteLLM is ever touched.
 const PREFIX = "ollama/";
+const MANAGED_BY = "ollama-manager";
+
+interface LiteLLMEntry {
+  model_name?: unknown;
+  litellm_params?: { model?: unknown; api_base?: unknown } | null;
+  model_info?: { id?: unknown; managed_by?: unknown } | null;
+}
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : "Network error");
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHost(value: string): string {
+  return value.replace(/\/+$/, "");
+}
 
 export function createLiteLLMSync({
   url,
@@ -29,14 +48,17 @@ export function createLiteLLMSync({
   intervalMin,
   ollamaHost,
   fetchFn = fetch as FetchFn,
+  timeoutMs = 30_000,
 }: {
   url: string;
   key: string;
   intervalMin: number;
   ollamaHost: string;
   fetchFn?: FetchFn;
+  timeoutMs?: number;
 }) {
   const enabled = !!(url && key);
+  const normalizedHost = normalizeHost(ollamaHost);
   let lastSync: SyncResult | null = null;
   let inProgress = false;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -46,20 +68,112 @@ export function createLiteLLMSync({
     ...(json ? { "Content-Type": "application/json" } : {}),
   });
 
-  // Best-effort reads: null on any failure, so a missing list only skips the
-  // part of the sync that needs it.
-  const getJson = (path: string) =>
-    fetchFn(`${url}${path}`, { headers: headers() })
-      .then(async (r) => (r.ok ? r.json() : null))
-      .catch(() => null);
+  // Every read and write gets its own timeout, including reading the body: a
+  // hanging proxy or Ollama must never leave a sync (or its inProgress flag) stuck.
+  async function fetchText(
+    target: string,
+    init: RequestInit = {},
+  ): Promise<{ ok: boolean; status: number; text: string }> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`Request timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+    });
+    try {
+      const work = (async () => {
+        const resp = await fetchFn(target, { ...init, signal: controller.signal });
+        const text = await resp.text();
+        return { ok: resp.ok, status: resp.status, text };
+      })();
+      return await Promise.race([work, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
 
-  async function post(path: string, body: unknown): Promise<Response> {
-    return fetchFn(`${url}${path}`, {
+  async function post(path: string, body: unknown) {
+    return fetchText(`${url}${path}`, {
       method: "POST",
       headers: headers(true),
       body: JSON.stringify(body),
     });
   }
+
+  async function loadOllamaModels(): Promise<string[]> {
+    let res: { ok: boolean; status: number; text: string };
+    try {
+      res = await fetchText(`${normalizedHost}/api/tags`);
+    } catch (e) {
+      throw new Error(`Ollama unreachable: ${errorText(e)}`);
+    }
+    if (!res.ok) throw new Error(`Ollama unreachable: HTTP ${res.status}`);
+    const body = parseJson(res.text) as { models?: unknown } | null;
+    if (!body || !Array.isArray(body.models)) {
+      throw new Error("Ollama returned an invalid model list (no models array)");
+    }
+    return body.models
+      .map((m: { name?: unknown }) => (typeof m?.name === "string" ? m.name : ""))
+      .filter(Boolean);
+  }
+
+  async function proxyIsEmpty(): Promise<boolean> {
+    let res: { ok: boolean; status: number; text: string };
+    try {
+      res = await fetchText(`${url}/models`, { headers: headers() });
+    } catch (e) {
+      throw new Error(`LiteLLM /models check failed: ${errorText(e)}`);
+    }
+    if (res.status !== 200) throw new Error(`LiteLLM /models check failed: HTTP ${res.status}`);
+    const body = parseJson(res.text) as { data?: unknown } | null;
+    if (!body || !Array.isArray(body.data)) {
+      throw new Error("LiteLLM /models check failed: invalid response (no data array)");
+    }
+    return body.data.length === 0;
+  }
+
+  async function loadLiteLLMEntries(): Promise<LiteLLMEntry[]> {
+    let res: { ok: boolean; status: number; text: string };
+    try {
+      res = await fetchText(`${url}/model/info`, { headers: headers() });
+    } catch (e) {
+      throw new Error(`LiteLLM model list failed: ${errorText(e)}`);
+    }
+    if (!res.ok) {
+      const notLoaded =
+        res.text.includes("LLM Model List not loaded") ||
+        res.text.includes("LLM Router is not loaded");
+      if (res.status === 500 && notLoaded && (await proxyIsEmpty())) return [];
+      throw new Error(
+        `LiteLLM model list failed: HTTP ${res.status}${res.text ? ` — ${res.text.slice(0, 100)}` : ""}`,
+      );
+    }
+    const body = parseJson(res.text) as { data?: unknown } | null;
+    if (!body || !Array.isArray(body.data)) {
+      throw new Error("LiteLLM model list failed: invalid response (no data array)");
+    }
+    return body.data as LiteLLMEntry[];
+  }
+
+  const entryName = (entry: LiteLLMEntry) =>
+    typeof entry?.model_name === "string" ? entry.model_name : "";
+
+  const apiBaseOf = (entry: LiteLLMEntry) => {
+    const apiBase = entry?.litellm_params?.api_base;
+    return typeof apiBase === "string" && normalizeHost(apiBase) === normalizedHost;
+  };
+
+  const isOurs = (entry: LiteLLMEntry) =>
+    entry?.model_info?.managed_by === MANAGED_BY && apiBaseOf(entry);
+
+  const isOlder = (entry: LiteLLMEntry) => {
+    const marker = entry?.model_info?.managed_by;
+    const model = entry?.litellm_params?.model;
+    const name = entryName(entry);
+    return (marker === undefined || marker === null) && model === name && apiBaseOf(entry);
+  };
 
   async function sync(): Promise<SyncResult> {
     inProgress = true;
@@ -68,26 +182,13 @@ export function createLiteLLMSync({
       result.details.push({ status, message });
 
     try {
-      const [ollamaData, llmData, llmInfoData] = await Promise.all([
-        fetchFn(`${ollamaHost}/api/tags`).then(async (r) => {
-          if (!r.ok) throw new Error(`Ollama unreachable: HTTP ${r.status}`);
-          return r.json();
-        }),
-        getJson("/models"),
-        // Used only for de-registration below (needs each model's internal id,
-        // which /models doesn't expose). A failure just skips orphan cleanup.
-        getJson("/model/info"),
-      ]);
-
-      const ollamaModels: string[] = (ollamaData.models || [])
-        .map((m: { name?: string }) => m.name || "")
-        .filter(Boolean);
+      const ollamaModels = await loadOllamaModels();
+      const entries = await loadLiteLLMEntries();
       if (ollamaModels.length === 0) push("info", "No models found in Ollama");
 
-      const existing = new Set<string>(
-        (llmData?.data || []).map((m: { id?: string }) => m.id).filter(Boolean),
-      );
+      const existing = new Set(entries.map(entryName).filter(Boolean));
 
+      let aborted = false;
       for (const name of ollamaModels) {
         const fullName = `${PREFIX}${name}`;
         if (existing.has(fullName)) {
@@ -99,44 +200,57 @@ export function createLiteLLMSync({
           const resp = await post("/model/new", {
             model_name: fullName,
             litellm_params: { model: fullName, api_base: ollamaHost },
+            model_info: { managed_by: MANAGED_BY },
           });
           if (resp.ok) {
             result.success++;
             push("success", `Registered ${name}`);
           } else {
             result.failed++;
-            push("failed", `${name}: HTTP ${resp.status} — ${(await resp.text()).slice(0, 100)}`);
+            push("failed", `${name}: HTTP ${resp.status} — ${resp.text.slice(0, 100)}`);
           }
         } catch (e) {
           result.failed++;
           push("failed", `${name}: ${errorText(e)}`);
+          aborted = true;
+          break;
         }
       }
+      if (aborted) return result;
 
-      // De-registration: remove our entries for models that no longer exist in
-      // Ollama, so deleted models don't leave dead routes behind.
+      // De-registration only touches entries this tool created for this Ollama
+      // host, and only while a non-empty Ollama list proves the model is gone.
       const current = new Set(ollamaModels.map((n) => `${PREFIX}${n}`));
-      const infoList: Array<{ model_name?: string; model_info?: { id?: string } }> =
-        llmInfoData?.data ?? llmInfoData ?? [];
-      for (const entry of infoList) {
-        const modelName = entry.model_name;
-        const id = entry.model_info?.id;
-        if (!modelName || !id || !modelName.startsWith(PREFIX) || current.has(modelName)) continue;
-        try {
-          const resp = await post("/model/delete", { id });
-          if (resp.ok) {
-            push("info", `Removed ${modelName} — no longer in Ollama`);
-          } else {
-            result.failed++;
-            push("failed", `Failed to remove ${modelName}: HTTP ${resp.status}`);
+      if (ollamaModels.length > 0) {
+        for (const entry of entries) {
+          const modelName = entryName(entry);
+          if (!modelName.startsWith(PREFIX) || current.has(modelName)) continue;
+          if (isOurs(entry)) {
+            const id = entry.model_info?.id;
+            if (typeof id !== "string" || !id) continue;
+            try {
+              const resp = await post("/model/delete", { id });
+              if (resp.ok) {
+                push("info", `Removed ${modelName} — no longer in Ollama`);
+              } else {
+                result.failed++;
+                push("failed", `Failed to remove ${modelName}: HTTP ${resp.status}`);
+              }
+            } catch (e) {
+              result.failed++;
+              push("failed", `Failed to remove ${modelName}: ${errorText(e)}`);
+              break;
+            }
+          } else if (isOlder(entry)) {
+            push(
+              "info",
+              `Kept ${modelName} — no longer in Ollama; created by an older version, delete it in LiteLLM if stale`,
+            );
           }
-        } catch (e) {
-          result.failed++;
-          push("failed", `Failed to remove ${modelName}: ${errorText(e)}`);
         }
       }
     } catch (e) {
-      push("failed", `Sync error: ${e instanceof Error ? e.message : "Unknown error"}`);
+      push("failed", `Sync error: ${errorText(e)}`);
     } finally {
       inProgress = false;
       result.time = Date.now();
